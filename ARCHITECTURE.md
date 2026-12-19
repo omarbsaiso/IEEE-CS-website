@@ -19,6 +19,8 @@ The existing React 19, TypeScript, and Vite frontend is retained. The earlier ME
 - Firebase Authentication, Cloud Firestore, Firebase Storage, Firebase Cloud Functions, and Firestore Security Rules are the approved backend.
 - `users/{uid}.accountStatus` is the only account-status source of truth.
 - Firebase UID is the canonical member and account relationship ID.
+- The project owner will bootstrap and act as the initial Super Admin during development.
+- Institutional ownership and later Super Admin transfer are requirements, not immediate implementation assumptions.
 - Admin authorization is server-authoritative through `authorize(uid, section, action)`.
 - Privileged authorization actions are limited to `view`, `create`, `update`, `delete`, `approve`, and `export`.
 - Firebase custom claims are only coarse role mirrors, never the sole authorization source.
@@ -27,21 +29,39 @@ The existing React 19, TypeScript, and Vite frontend is retained. The earlier ME
 - Safe owner-editable profile data is stored separately in `userProfiles/{uid}`.
 - Cloud Functions issue short-lived signed Storage upload and download URLs.
 - Membership applications use explicit Pending, Approved, and Rejected states.
+- Authentication is required before membership application submission.
+- Rejected applicants may edit and resubmit with the same account.
+- Rejected resubmissions reuse the same application record and `applicationId`; no new application record is created.
+- Rejection reasons are visible to applicants.
+- Application decisions and resubmissions remain in the same application's decision history and are also represented in audit history.
 - Event registration and cancellation capacity changes run in Cloud Functions transactions.
+- Event and workshop registrations require Firebase Authentication and are linked to UID.
+- Full events and workshops use waitlists and transaction-safe automatic confirmed-to-waitlist promotion.
+- Rejected membership applications are deleted 14 days after rejection. Contact messages are deleted 14 days after submission time.
+- Audit logs are deleted 14 days after creation.
+- Firebase App Check is enforced in Production for public Cloud Functions and upload operations; failed verification is rejected.
+- App Check, rate limiting, CAPTCHA for contact forms, and server-side validation are required.
+- Exports use CSV for structured data and PDF for reports/statistics.
+- Profile images are limited to 2 MB; other images to 5 MB; PDFs to 10 MB.
+- JPEG, PNG, WebP and PDF are the approved upload formats.
+- Article content uses structured rich-text JSON and never arbitrary HTML.
+- Automated daily backups retain backups for 30 days, with additional backups before major schema or deployment changes.
+- Development and Production use separate Firebase projects; Development must contain no real member data.
+- The official IEEE-provided domain will be used for production; Firebase default domains are temporary.
+- `me-central1` is preferred, subject to independent service support, compatibility and data residency review.
 - Password recovery uses Firebase Authentication's built-in recovery flow; no custom Cloud Function performs password recovery.
+- Account email verification is required during account creation.
 
 ### Unresolved policy decisions
 
-- Whether unauthenticated membership applications are allowed.
-- Whether unauthenticated event registrations are allowed.
-- Membership application cycle definition and resubmission model.
-- Waitlist automatic promotion versus explicit confirmation.
-- Institutional email-domain and email-verification policy.
-- Retention, deletion, and anonymization periods.
-- Storage MIME types, limits, download URL lifetime, and public-cache behavior.
-- Firebase region, hosting, backup, and restore requirements.
-- Export format and synchronous/asynchronous delivery.
-- Article rich-text format.
+- Membership application cycle format and whether cycles are explicitly represented.
+- Waitlist notification timing and delivery content.
+- Email provider selection and notification sender configuration.
+- Exact Firebase/GCP backup mechanism and console/API configuration.
+- Confirmation of service support and location compatibility for `me-central1`.
+- Final Storage signed-URL lifetime and public download cache lifetime.
+- Export file naming, compression, and delivery-window details.
+- Exact Rich Text JSON depth, block-count, serialized-size, and nesting limits.
 
 Institutional policy decisions listed here must not be inferred during implementation.
 
@@ -120,6 +140,10 @@ Rules:
 - Authentication, accountStatus, UID relationships, provider IDs, and last-login metadata are server-managed.
 - A user account is independent of membership application state.
 - An account is not proof of approved membership.
+- Disabling an account is server-authorized and must disable Firebase Authentication, revoke existing sessions/tokens, and set `users/{uid}.accountStatus` to `disabled`.
+- Disabling preserves `users`, `members`, application, registration, public-profile and audit-history data that is still within retention.
+- Re-enabling requires an authorized Admin or Super Admin server operation and must restore only the account-enabled state; it must not recreate deleted operational records or bypass 14-day retention.
+- Account disable and re-enable operations must be enforced in every privileged Cloud Function and ownership-sensitive function, not only in frontend routing.
 
 Email and authentication metadata must remain in this private collection and must never be returned by public queries.
 
@@ -158,7 +182,7 @@ The profile document must contain no email address, student ID, provider metadat
 
 ```text
 {
-  applicantUid: uid | null,
+  applicantUid: uid,
   applicationCycleId: string,
   fullName: string,
   studentId: string,
@@ -173,25 +197,40 @@ The profile document must contain no email address, student ID, provider metadat
   reviewedAt: Timestamp | null,
   reviewedBy: uid | null,
   reviewNote: string | null,
+  rejectionReason: string | null,
+  canResubmit: boolean,
+  latestDecisionId: string | null,
+  decisionHistory: [
+    {
+      decisionId: string,
+      type: "submitted" | "rejected" | "approved" | "resubmitted",
+      reason: string | null,
+      reviewerUid: uid | null,
+      createdAt: Timestamp
+    }
+  ],
   memberId: uid | null,
-  isArchived: false,
   createdAt: Timestamp,
   updatedAt: Timestamp
 }
 ```
 
-Use `applicantUid` for account-linked applications and `null` only for a deliberately approved unauthenticated application flow. The policy for unauthenticated applications is unresolved and must be approved before implementation.
+Authentication is mandatory. `applicantUid` is always the authenticated Firebase UID.
 
 `applicationCycleId` is required for every application and must be assigned by the server. It identifies the enrollment or onboarding cycle that makes duplicate rules meaningful. The institutional cycle format and how cycles are created are unresolved policy decisions. Do not derive it from a display name or year string entered by a user.
 
-Duplicate application checks use `applicantUid + applicationCycleId` for authenticated applicants and normalized email + `applicationCycleId` for approved anonymous submissions. The server only blocks active `pending` or `approved` applications; `rejected` applications are handled by the separately approved resubmission policy.
+Duplicate application checks use `applicantUid + applicationCycleId`. The server blocks active `pending` or `approved` applications. Rejected applications may be edited and resubmitted by the same authenticated account using the same `applicationId`; a resubmission does not create a second `membershipApplications` document.
 
 Rejected applications:
 
 - Do not create a member.
-- May be corrected and resubmitted only through an explicit server operation.
-- A resubmission is a new application or a server-controlled transition back to pending. The chosen model is unresolved.
+- Record `rejectionReason`, which is visible to the applicant.
+- May be corrected and resubmitted by the same UID through an explicit server operation.
+- Reuse the same `applicationId`.
+- Append the original decision and each resubmission as entries in `decisionHistory`; keep only audit-minimized snapshots.
+- Record the same decisions in audit history where an audit event is required.
 - A rejected application must not become approved by direct frontend updates.
+- Rejected applications are deleted 14 days after rejection by scheduled server-side deletion.
 
 ### 4.3 `members/{uid}`
 
@@ -281,6 +320,7 @@ One document per Admin:
     events: {...},
     eventRegistrations: {...},
     workshops: {...},
+    workshopRegistrations: {...},
     projects: {...},
     articles: {...},
     teamMembers: {...},
@@ -365,8 +405,8 @@ The current five committee entries may remain static until verification. They mu
   requirements: string | null,
   registrationStatus: "coming_soon" | "open" | "closed" | "full",
   waitlistEnabled: boolean,
+  cancellationAllowedUntil: Timestamp,
   isPublished: boolean,
-  workshopId: string | null,
   isArchived: false,
   createdAt: Timestamp,
   updatedAt: Timestamp
@@ -396,7 +436,7 @@ Capacity is enforced by transaction against this document and `events/{eventId}`
 ```text
 {
   eventId: string,
-  uid: uid | null,
+  uid: uid,
   fullName: string,
   emailLower: string,
   studentId: string | null,
@@ -415,7 +455,7 @@ Capacity is enforced by transaction against this document and `events/{eventId}`
 }
 ```
 
-For authenticated users, use deterministic ID `eventId_uid`. For explicitly approved anonymous registrations, use a random ID and server-controlled duplicate checks. Email uniqueness alone is not reliable and must not be the only key.
+Authentication is mandatory. Use deterministic ID `eventId_uid` for event registrations. Email uniqueness is not used as the registration key.
 
 Duplicate prevention and all capacity changes use the Cloud Function transaction described below.
 
@@ -434,6 +474,7 @@ Duplicate prevention and all capacity changes use the Cloud Function transaction
   speakerIds: string[],
   capacity: number | null,
   waitlistEnabled: boolean,
+  cancellationAllowedUntil: Timestamp,
   posterStoragePath: string | null,
   isPublished: boolean,
   isArchived: false,
@@ -442,15 +483,51 @@ Duplicate prevention and all capacity changes use the Cloud Function transaction
 }
 ```
 
-Event/workshop relationship:
+Workshops are independent and do not require an event relationship.
 
-- A workshop may optionally be represented as a public event.
-- `events/{eventId}.workshopId` is the canonical relationship when a workshop is also an event.
-- `workshops/{workshopId}.eventId` may be omitted unless a workshop-to-event lookup is required.
-- Do not require both IDs to duplicate the relationship.
-- Registration belongs to the event if the workshop is exposed as an event. If registrations are directly workshop-specific, use `workshops/{id}` and the same registration pattern, but this relationship must be decided before implementation.
+Workshop capacity and registrations reuse the event registration model:
+
+- `workshopRegistrations/{workshopId_uid}`
+- `workshopRegistrationCounters/{workshopId}`
+- Authentication and UID are mandatory.
+- Duplicate registrations are prevented by deterministic document IDs.
+- Confirmed cancellation and waitlist promotion use the same transaction pattern and waitlist ordering.
+
+Workshop cancellation uses `workshops/{workshopId}.cancellationAllowedUntil`. An authenticated owner may cancel only before that server-validated deadline. Authorized Admins may manage registrations independently of the deadline according to `workshopRegistrations` permissions. All workshop counter updates, cancellation transitions and automatic waitlist promotions must run in the same transaction pattern as events, with Notification Outbox entries enqueued atomically.
+
+The workshop document must not include an event link. Events and workshops remain independent registrations and capacity models.
 
 The currently available frontend has no workshop records. A separate workshop collection will not alter public UI until content is created.
+
+### 4.11.1 `workshopRegistrationCounters/{workshopId}`
+
+```text
+{
+  confirmedCount: number,
+  waitlistCount: number,
+  updatedAt: Timestamp
+}
+```
+
+### 4.11.2 `workshopRegistrations/{workshopId_uid}`
+
+Use the same registration fields and lifecycle states as event registrations:
+
+```text
+{
+  workshopId: string,
+  uid: uid,
+  status: "confirmed" | "cancelled" | "waitlisted",
+  submittedAt: Timestamp,
+  confirmedAt: Timestamp | null,
+  cancelledAt: Timestamp | null,
+  waitlistedAt: Timestamp | null,
+  waitlistOrderKey: string | null,
+  isArchived: false,
+  createdAt: Timestamp,
+  updatedAt: Timestamp
+}
+```
 
 ### 4.12 `projects/{projectId}`
 
@@ -486,7 +563,11 @@ The current `CHAPTER_PROJECTS` array remains empty until verified.
   title: string,
   slug: string,
   excerpt: string,
-  body: {},
+  content: {
+    type: "richText",
+    version: 1,
+    blocks: []
+  },
   category: "article" | "news" | "blog",
   authorName: string,
   authorUid: uid | null,
@@ -499,11 +580,27 @@ The current `CHAPTER_PROJECTS` array remains empty until verified.
 }
 ```
 
-The implementation decision for article rich text remains open:
+Article rich text is structured JSON. Supported block types must be limited and validated:
 
-- Structured JSON is preferred for controlled rendering.
-- Sanitized HTML is acceptable only if a server-side sanitizer and strict field policy are added.
-- Arbitrary HTML must not be accepted.
+- heading
+- paragraph
+- bold/italic/underline formatting marks
+- ordered and unordered lists
+- link
+- image with alt text
+
+The implementation schema must explicitly define:
+
+- A maximum document depth and maximum block count.
+- A maximum serialized JSON size.
+- Allowed heading levels and formatting-mark combinations.
+- Ordered and unordered list nesting limits.
+- Allowed link URL schemes and maximum link text/URL lengths.
+- Required nonempty `altText` for images.
+- A validated `imageStoragePath` and no arbitrary HTML or script-bearing fields.
+
+Images use `imageStoragePath` or a validated Storage reference; arbitrary external image HTML is not allowed.
+Arbitrary HTML is prohibited. Server-side validation and sanitization must enforce allowed block types, mark types, URL schemes, image fields, and maximum document depth/size before publication.
 
 Status is single-source. Do not also maintain an independent `isPublished` field for articles.
 
@@ -529,6 +626,7 @@ Status is single-source. Do not also maintain an independent `isPublished` field
 ```
 
 Public reads are denied. Public create access requires a server function, rate limiting or App Check, and field validation.
+Contact form submission also requires CAPTCHA verification by a server-side validator and server-side input validation.
 
 ### 4.15 `websiteContent/{contentId}`
 
@@ -593,20 +691,41 @@ Do not seed derived values. Existing values remain zero until verified.
 ```text
 {
   actorUid: uid | "system",
-  actorRole: "super_admin" | "admin" | "system",
-  section: string,
   action: string,
-  resourceType: string,
-  resourceId: string | null,
+  section: string,
+  targetId: string | null,
+  timestamp: Timestamp,
   result: "success" | "denied" | "failed",
-  reasonCode: string | null,
   metadata: {},
-  requestId: string,
-  createdAt: Timestamp
+  approvalReference: string | null
 }
 ```
 
 Do not store full before/after documents by default.
+
+### 4.19 `notificationOutbox/{notificationId}`
+
+Server-side notification queue:
+
+```text
+{
+  notificationId: string,
+  type: "membership_decision" | "event_registration" | "workshop_registration" | "waitlist_promotion",
+  recipientUid: uid,
+  templateId: string,
+  idempotencyKey: string,
+  status: "pending" | "processing" | "delivered" | "failed",
+  deliveryStatus: string,
+  attempts: number,
+  nextAttemptAt: Timestamp | null,
+  payloadReference: string,
+  createdAt: Timestamp,
+  updatedAt: Timestamp,
+  deliveredAt: Timestamp | null
+}
+```
+
+Notification payloads must exclude unnecessary sensitive fields. The queue supports retries and delivery status tracking. Email failure must not reverse membership, registration, approval or waitlist business transactions. Safe failures must be logged and retried according to an implementation-defined bounded retry policy.
 
 ## 5. Centralized Authorization Model
 
@@ -634,6 +753,7 @@ Section identifiers:
 - `events`
 - `eventRegistrations`
 - `workshops`
+- `workshopRegistrations`
 - `projects`
 - `articles`
 - `teamMembers`
@@ -658,6 +778,15 @@ Privileged function mappings must use these exact action names:
 | Membership approval/rejection | `membershipApplications` | `approve` |
 | Publish or verify an approval-sensitive record | Relevant section | `approve` where the section defines approval; otherwise `update` |
 | Export records or files | Relevant section | `export` |
+
+Publishing uses only these existing actions:
+
+- `create` creates drafts or unpublished content.
+- `update` edits existing content.
+- `approve` approves content for publication.
+- `delete` archives or deletes content according to that collection's approved lifecycle.
+
+No separate publish permission action is introduced.
 
 Account disable/enable uses `section: "users"` and `action: "update"`. Role changes use `section: "adminRoles"` and `action: "update"`. Permission changes use `section: "adminPermissions"` and `action: "update"`. Storage operations use `section: "storage"` with the matching create/view/delete/export action. These administrative sections remain Super Admin-only and are not ordinary delegated Admin sections unless explicitly added to the permission model.
 
@@ -721,6 +850,9 @@ This requirement applies to public reads of:
 - `workshops`
 - `projects`
 - `achievements`
+- `websiteContent`: also require `status == "published"` and `isArchived == false`
+- `articles`: require `status == "published"` rather than `isPublished`
+- `statistics`: require `isPublic == true` and `isArchived == false`
 
 The implementation must not rely on a Security Rule to hide documents that a broad collection query can otherwise return. Admin or privileged queries may use separate, authorized paths and must not accidentally include unpublished or private content in public-facing projections.
 
@@ -784,6 +916,8 @@ The first Super Admin must be created outside public frontend actions:
 6. Create a bootstrap audit log.
 7. Destroy or invalidate bootstrap credentials.
 
+The initial Super Admin is the Project Owner for Development and, when approved, the initial Production owner. Institutional ownership transfer and future promotion of other Super Admins must use a non-public, project-owner-controlled procedure. It must verify identity out of band, require project-owner approval until transfer is complete, atomically update `adminRoles`, refresh/revoke claims where required, record an `approvalReference`, and preserve an append-only audit trail.
+
 Acceptable bootstrap mechanisms are not selected here. Examples for later review include a secure Firebase Admin script run by an authorized project owner or a temporary one-time Cloud Function disabled immediately after use. The public frontend must never expose this function or assignment path.
 
 No institution-owned identity or approval source is assumed.
@@ -805,11 +939,9 @@ The number of recovery administrators and institutional approval requirements ar
 
 ## 8. Membership Scenarios
 
-### Application without account
+### Application requires an account
 
-Only supported if the institution approves anonymous applications. Submission must use a Cloud Function with App Check/rate limiting and a server-generated application ID. `applicantUid` remains `null`. The account can later be linked during account creation or approval.
-
-Unresolved: whether an official account must exist before an application.
+Authentication is required before submission. Every `membershipApplications/{applicationId}` record contains `applicantUid`. Creating an application without an authenticated UID is not supported.
 
 ### Account without application
 
@@ -831,28 +963,24 @@ Approval runs in a transaction:
 6. Add no public profile unless explicitly published.
 7. Audit the approval.
 
-`uid` must exist for an account-linked approval. If the application is anonymous, identity linking is a separate verified operation.
+`uid` must exist because every application is authenticated and account-linked.
 
 ### Rejected application
 
 Status becomes `rejected`. No member is created.
-
-Resubmission policy must be selected:
-
-- Preferred: create a new application document and invalidate or supersede the previous one.
-- Alternative: reopen the same application through a server-controlled status transition.
-
-The policy is unresolved. A direct user edit or status change is forbidden.
+The applicant can see `rejectionReason`.
+The applicant may edit and resubmit the same application or through an explicit server-controlled resubmission operation using the same account.
+The rejected decision and every resubmission are appended to membership history and audit history.
+Direct client status changes remain forbidden.
 
 ### Duplicate prevention
 
 Server-side checks must prevent duplicate active applications:
 
 - Authenticated: one active `pending` or `approved` application per UID for the same application cycle.
-- Anonymous: enforce a duplicate key based on normalized email plus a server-controlled application cycle.
 - Repeated email submissions are not allowed to bypass a pending or approved state.
 
-When a deterministic key is used, authenticated applications use `applicationId = applicationCycleId_uid`; approved anonymous applications use `applicationId = applicationCycleId_sha256(normalizedEmail)`. The email hash is only a server-generated duplicate key and must not replace the private application email field.
+Applications use the deterministic key `applicationCycleId_uid`. The application email is private and is not replaced by a hash.
 
 No institutional application cycle or duplicate window is assumed.
 
@@ -862,7 +990,7 @@ No institutional application cycle or duplicate window is assumed.
 
 1. Read `events/{eventId}` and `eventRegistrationCounters/{eventId}`.
 2. Verify the event is published, unarchived, and open.
-3. Verify registration is allowed for the user's account state or approved anonymous policy.
+3. Verify registration is allowed for the authenticated UID and active account state.
 4. Verify the deterministic duplicate key.
 5. If a duplicate exists, return an idempotent result or existing registration.
 6. If capacity is available, create a `confirmed` registration.
@@ -876,12 +1004,14 @@ No institutional application cycle or duplicate window is assumed.
 
 1. Verify ownership or registration admin permission.
 2. Read the current registration.
-3. If status is already `cancelled`, return the existing cancellation result without writing or auditing a duplicate mutation.
-4. If status is `waitlisted`, mark it `cancelled`, decrement `waitlistCount`, set `cancelledAt`, clear `waitlistOrderKey`, and return.
-5. If status is `confirmed`, mark it `cancelled`, set `cancelledAt`, decrement `confirmedCount`, and promote the earliest eligible waitlisted registration.
-6. For promotion, atomically re-read the selected waitlisted registration, verify its event and status, set it to `confirmed`, set `confirmedAt`, set `waitlistOrderKey` to `null`, decrement `waitlistCount`, increment `confirmedCount`, and update event status.
-7. Update event status: keep `open` if there is remaining capacity, or `full` if promotion and capacity do not leave any slot.
-8. Audit only the first cancellation and each successful promotion. Repeated cancel calls are idempotent and do not create duplicate audit records or counter changes.
+3. If the caller is not an authorized registration admin, verify the caller UID owns the registration and compare server time to `events/{eventId}.cancellationAllowedUntil`; reject when the deadline has passed.
+4. If status is already `cancelled`, return the existing cancellation result without writing or auditing a duplicate mutation.
+5. If status is `waitlisted`, mark it `cancelled`, decrement `waitlistCount`, set `cancelledAt`, clear `waitlistOrderKey`, and return.
+6. If status is `confirmed`, mark it `cancelled`, set `cancelledAt`, decrement `confirmedCount`, and promote the earliest eligible waitlisted registration.
+7. For promotion, atomically re-read the selected waitlisted registration, verify its event and status, set it to `confirmed`, set `confirmedAt`, set `waitlistOrderKey` to `null`, decrement `waitlistCount`, increment `confirmedCount`, and update event status.
+8. Atomically enqueue confirmation and waitlist-promotion notification records in the Notification Outbox. Notification delivery failure must not roll back or reverse the registration transaction.
+9. Update event status: keep `open` if there is remaining capacity, or `full` if promotion and capacity do not leave any slot.
+10. Audit only the first cancellation and each successful promotion. Repeated cancel calls are idempotent and do not create duplicate audit records or counter changes.
 
 Waitlist behavior:
 
@@ -892,7 +1022,7 @@ Waitlist behavior:
 - If a promotion candidate is already cancelled or changed, the transaction skips it and considers the next eligible candidate.
 - A waitlist may remain until capacity is available or the event closes.
 - Promotion must be notification-safe and cannot be based solely on client reads.
-- Automatic promotion versus required waitlisted-user confirmation is unresolved. The approved default for the first implementation is not selected until policy review.
+- Automatic promotion is approved; notification delivery does not require user confirmation.
 
 Capacity is not enforced by frontend checks or direct Firestore writes.
 
@@ -910,6 +1040,13 @@ Permitted for:
 - Reading or updating `userProfiles/{uid}` only for the explicitly owner-editable safe fields.
 
 Password recovery is initiated through Firebase Authentication's built-in `sendPasswordResetEmail` flow or equivalent provider SDK API. No custom password-recovery Cloud Function is planned.
+
+Email verification:
+
+- Email verification must be initiated during account creation.
+- Firebase Authentication is the authoritative verification mechanism.
+- Sensitive account and membership operations must re-check `emailVerified` when Firebase Authentication/provider policy requires it.
+- Account documents may mirror verification state, but the server must not treat an unverified stale mirror as the sole source.
 
 Direct client Firestore writes must not be used for:
 
@@ -960,6 +1097,7 @@ Admin SDK bypasses Security Rules. Every privileged function must call `authoriz
 - `resubmitMembershipApplication`
 - `archiveMembershipApplication`
 - `exportMembershipApplications`
+- Server-side membership decision notification
 
 ### Admin & Permissions
 
@@ -984,6 +1122,8 @@ Bootstrap and recovery functions must be non-public and inaccessible through nor
 - `checkInEventRegistration`
 - `promoteWaitlistedRegistration`
 - `exportEventRegistrations`
+- Event/workshop registration confirmation notification
+- Waitlist promotion notification
 - workshop equivalents
 
 ### Content Management
@@ -1013,6 +1153,11 @@ Storage functions must verify ownership, section permissions, publication intent
 - `recalculateDerivedStatistics`
 - `verifyStatistic`
 - `runRetentionJobs`
+- `sendMembershipDecisionNotification`
+- `sendEventRegistrationNotification`
+- `sendWorkshopRegistrationNotification`
+- `sendWaitlistPromotionNotification`
+- `processNotificationOutbox`
 
 `writeAuditLog` must not be deployed as a callable, HTTP, or public function endpoint. It may be called only from trusted server modules after an operation has been authorized and the event is available to the server. Direct client writes to `auditLogs` are denied, and no API route may permit a client to supply actor identity or actor role.
 
@@ -1035,6 +1180,17 @@ GCS bucket IAM and signed-URL requirements:
 - Private download URL issuance must call `authorize` for staff access or verify ownership for the applicant/member.
 - Delete and overwrite operations must use authenticated Cloud Functions and least-privilege Admin SDK or GCS IAM; signed upload URLs must not grant separate delete capability.
 - Test cases must include direct object URL access, expired URL access, unauthorized content-type/size upload, cross-resource path upload, unpublished object download, archived object download, private object access by a different user, and private object access after account disable.
+
+Approved upload policy:
+
+- Profile images: maximum 2 MB.
+- Other images: maximum 5 MB.
+- PDFs: maximum 10 MB.
+- Allowed formats: JPEG, PNG, WebP and PDF.
+- Videos are not uploaded to Firebase Storage in the first implementation; use externally hosted video links only.
+
+Server-side validation must check authenticated ownership, target resource ID, MIME type, file extension, decoded file signature, size, and path namespace. Client MIME type and filename are not trusted. Profile-image and general-image paths must remain within their approved namespaces.
+An uploaded file must remain in a non-publishable state until server-side validation confirms actual signature/type, size, ownership, storage path, and basic file validity. Only then may it be referenced by a publishable record or issued for public download.
 
 Public-download implications:
 
@@ -1090,23 +1246,20 @@ Private access:
 - Export files require the relevant `export` permission.
 - Audit exports require `auditLogs.export`.
 
-Allowed MIME types and maximum sizes remain implementation decisions. Until resolved, executable files, archives, and arbitrary HTML/SVG uploads must remain prohibited.
+Approved MIME types and limits are JPEG, PNG, WebP and PDF, with 2 MB for profile images, 5 MB for other images and 10 MB for PDFs. Videos use external links and are not uploaded through this architecture.
 
 ## 13. Audit Log Data Minimization
 
 Audit logs must contain:
 
 - Actor UID
-- Actor role snapshot
-- Section
 - Action
-- Resource type
-- Resource ID
-- Result
-- Reason code
-- Request ID
+- Section
+- Target ID
 - Timestamp
+- Result
 - Minimal metadata such as status transition and field names
+- `approvalReference` where the event is an approval or publication decision
 
 Audit logs must not contain by default:
 
@@ -1122,7 +1275,17 @@ Audit logs must not contain by default:
 
 If before/after values are necessary, store only a field allowlist or hashes of sensitive values. Sensitive values should be referenced by document ID only.
 
-Audit records are append-only and should not be edited or deleted by frontend clients. Retention and export policy remain unresolved.
+Audit records are append-only. Ordinary Admins cannot update or delete them, and direct client writes are denied. Read and export access are controlled by the `auditLogs.view` and `auditLogs.export` permissions. Super Admin operational access does not bypass auditing of audit-view/export or retention operations.
+
+Approved retention:
+
+- Rejected membership applications: delete 14 days after rejection.
+- Contact messages: delete 14 days after submission time. Reading or answering the message does not restart or extend the retention period.
+- Audit logs: delete 14 days after creation.
+
+Deletion is performed only by scheduled server-side Cloud Functions or scheduled jobs. These retention periods do not alter backup retention.
+
+Short 14-day audit-log retention reduces forensic and accountability history. It may make investigation of membership decisions, permission changes, exports, registration changes, and backup operations more difficult. It also means audit logs cannot be relied on as a long-term compliance or dispute record. A separate long-term approved archival/immutability policy, if introduced later, must be explicitly provisioned and must not be confused with this current deletion requirement.
 
 ## 14. Permission Matrix
 
@@ -1133,6 +1296,7 @@ Audit records are append-only and should not be edited or deleted by frontend cl
 | Events | Configurable | Configurable | Configurable | Configurable | Configurable | Configurable |
 | Event Registrations | Configurable | Configurable | Configurable | Configurable | Configurable | Configurable |
 | Workshops | Configurable | Configurable | Configurable | Configurable | Configurable | Configurable |
+| Workshop Registrations | Configurable | Configurable | Configurable | Configurable | Configurable | Configurable |
 | Projects | Configurable | Configurable | Configurable | Configurable | Configurable | Configurable |
 | Articles | Configurable | Configurable | Configurable | Configurable | Configurable | Configurable |
 | Team Members | Configurable | Configurable | Configurable | Configurable | Configurable | Configurable |
@@ -1153,7 +1317,6 @@ Delete should represent permanent or soft-delete workflow according to the lifec
 - `membershipApplications`: `applicantUid ASC`, `status ASC`, `submittedAt DESC`
 - `membershipApplications`: `applicationCycleId ASC`, `status ASC`, `submittedAt DESC`
 - `membershipApplications`: `applicantUid ASC`, `applicationCycleId ASC`, `status ASC`
-- `membershipApplications`: `emailLower ASC`, `applicationCycleId ASC`, `status ASC`
 - `members`: `isArchived ASC`, `committeeIds ARRAY`, `membershipStartAt DESC`
 - `publicMemberProfiles`: `isPublished ASC`, `isArchived ASC`, `displayOrder ASC`
 - `teamMembers`: `isPublished ASC`, `isArchived ASC`, `displayOrder ASC`
@@ -1163,6 +1326,9 @@ Delete should represent permanent or soft-delete workflow according to the lifec
 - `eventRegistrations`: `eventId ASC`, `status ASC`, `submittedAt DESC`
 - `eventRegistrations`: `eventId ASC`, `status ASC`, `waitlistOrderKey ASC`
 - `eventRegistrations`: `uid ASC`, `submittedAt DESC`
+- `workshopRegistrations`: `workshopId ASC`, `status ASC`, `submittedAt DESC`
+- `workshopRegistrations`: `workshopId ASC`, `status ASC`, `waitlistOrderKey ASC`
+- `workshopRegistrations`: `uid ASC`, `submittedAt DESC`
 - `workshops`: `isPublished ASC`, `isArchived ASC`, `startsAt ASC`
 - `projects`: `isPublished ASC`, `isArchived ASC`, `category ASC`, `isFeatured DESC`
 - `articles`: `status ASC`, `publishedAt DESC`
@@ -1170,8 +1336,9 @@ Delete should represent permanent or soft-delete workflow according to the lifec
 - `achievements`: `isPublished ASC`, `isArchived ASC`, `date DESC`
 - `contactMessages`: `status ASC`, `submittedAt DESC`
 - `websiteContent`: `page ASC`, `status ASC`, `updatedAt DESC`
-- `auditLogs`: `section ASC`, `createdAt DESC`
-- `auditLogs`: `actorUid ASC`, `createdAt DESC`
+- `auditLogs`: `section ASC`, `timestamp DESC`
+- `auditLogs`: `actorUid ASC`, `timestamp DESC`
+- `notificationOutbox`: `status ASC`, `nextAttemptAt ASC`
 
 Every public or admin query must be checked against generated or explicit composite indexes during implementation.
 
@@ -1182,7 +1349,7 @@ Use archive as the default lifecycle.
 | Data type | Archive strategy | Permanent deletion |
 |---|---|---|
 | Users/accounts | Disable and set account archive state | Only for approved privacy deletion after dependent handling |
-| Membership applications | Soft archive after retention/closure | Restricted after retention policy |
+| Membership applications | Soft archive while active; rejected applications remain available until 14-day deletion | Scheduled server deletion 14 days after rejection |
 | Members | Archive/suspend and unpublish public profile | Restricted; anonymize when historical records require retention |
 | Admin roles/permissions | Disable/revoke; retain audit history | Rare; never lose accountability trail |
 | Team members | Unpublish and archive | Rare and only after dependencies are resolved |
@@ -1193,10 +1360,10 @@ Use archive as the default lifecycle.
 | Projects | Archive and unpublish | Rare |
 | Articles | Use status `archived` | Permanent delete only for approved removal or unneeded draft |
 | Achievements | Unpublish and archive | Rare |
-| Contact messages | Close and archive | After retention/anonymization policy |
+| Contact messages | Close and archive | Scheduled deletion 14 days after submission time |
 | Website content | Draft/published/archive versioning | Normally replace or archive, not delete |
 | Statistics | Supersede or archive incorrect versions | Rare |
-| Audit logs | Retain and export | Normally prohibited |
+| Audit logs | Retain for 14 days only | Scheduled server deletion 14 days after creation; not permanently retained |
 
 Permanent deletion must be a Cloud Function, require Super Admin approval, verify dependencies and backups, and write a minimal audit result.
 
@@ -1206,12 +1373,13 @@ Permanent deletion must be a Cloud Function, require Super Admin approval, verif
 - `userProfiles/{uid}` is the separate owner-readable safe profile.
 - `members/{uid}` is the private approved-member record.
 - `publicMemberProfiles/{uid}` is the public projection.
-- `membershipApplications/{applicationId}` has an optional `applicantUid`.
+- `membershipApplications/{applicationId}` always links to `applicantUid`.
+- `workshopRegistrations/{workshopId_uid}` links to a workshop and UID.
 - `adminRoles/{uid}` and `adminPermissions/{uid}` use UID.
 - `teamMembers/{id}` may link to `uid`, but must not duplicate private member fields.
-- `events/{id}` may link to `workshops/{id}` through `workshopId`.
-- `eventRegistrations/{id}` links to `events/{id}` and optional UID.
-- `workshops/{id}` is separate unless an event explicitly references it.
+- `eventRegistrations/{id}` links to `events/{id}` and UID.
+- `workshops/{id}` is independent and does not require or link to an event.
+- `workshopRegistrations/{workshopId_uid}` links to `workshops/{id}` and UID.
 - `articles/{id}` may link to author UID.
 - `projects/{id}` may link to an approved member UID.
 - `achievements/{id}` is independent.
@@ -1233,25 +1401,79 @@ Permanent deletion must be a Cloud Function, require Super Admin approval, verif
 
 No migration script or Firebase initialization is part of this architecture phase.
 
+## 18.1 Anti-Abuse and Server Validation
+
+- Firebase App Check is enforced in Production for public Cloud Functions and upload operations. Failed App Check verification rejects the request.
+- Development-only local/App Check exceptions must never be permitted to weaken or bypass Production App Check enforcement.
+- Rate limiting must be applied to membership submission, contact submission, registration, authentication-sensitive operations, and upload authorization.
+- The contact form requires a CAPTCHA challenge verified by the server.
+- Cloud Functions must validate enums, UID ownership, required fields, field types, string lengths, URL schemes, IDs, and state transitions.
+- Client-side validation is not a security boundary.
+
+## 18.2 Exports
+
+Exports use:
+
+- CSV for structured/tabular data, including memberships, registrations, and contact records.
+- PDF for reports and statistics.
+
+Export operations must call `authorize(uid, section, "export")`. Sensitive exports must be server-generated, stored privately, and issued through a short-lived authorized download URL. The same export permission applies to all sections; frontend visibility does not grant access.
+Exports must exclude credentials, password fields, Firebase provider metadata, unnecessary student IDs, and unrelated personal fields. Every export operation must append an audit record containing actor UID, section, target scope, result, and export reference without embedding sensitive row data.
+
+## 18.3 Region and Residency
+
+`me-central1` is the preferred region because it is the closest specified architecture option, but it must not be assumed available for every required service.
+
+Before environment creation:
+
+1. Confirm Firestore, Cloud Functions, Storage and Firebase Authentication compatibility in `me-central1`.
+2. Verify Firebase Hosting configuration and custom-domain support independently.
+3. Compare supported alternatives if any required service is unavailable or if residency requirements cannot be met.
+4. Record the selected Firestore, Functions and Storage locations independently; they are not assumed to be identical.
+
+No production resources are created during architecture planning.
+
+## 18.4 Backups
+
+Automated daily backups are required:
+
+- Backup retention: 30 days.
+- Additional backups before major schema changes or production deployments.
+- Backups must cover Firestore data, Storage objects, Firestore Security Rules, Cloud Functions, and required project/IAM configuration.
+- Firebase Authentication data recovery/export capabilities must be tested and documented; if Firebase-managed Authentication recovery is incomplete, a separate approved account-recovery procedure must be defined.
+- Periodic restoration tests must verify data, rules, functions, Storage access, IAM, and configuration recovery.
+- Ordinary Admin users cannot create, modify, delete or restore backups.
+- Backup administration and restore/deletion operations are restricted to Super Admin-level operational access.
+- Every restore or deletion operation is logged.
+- Backup retention is independent of the 14-day application/contact/audit-log retention policy.
+- A restoration must immediately run a server-side post-restore retention pass that removes or marks expired operational records. Restored records older than 14 days must not remain readable or active.
+
+The implementation mechanism must be documented after Firebase/GCP feature support is verified. Candidate mechanisms include Firebase/Firestore managed backups or scheduled GCS-backed Firestore exports, but the final mechanism is unresolved until environment configuration is available. Required setup includes backup schedule, location, IAM, restore procedure, export path, service account permissions and retention enforcement.
+
+## 18.5 Environments
+
+- Development and Production must use separate Firebase projects.
+- Development may contain synthetic test data only and must not contain real member, application or contact data.
+- Development credentials and configuration must not be reused in Production.
+- Environment-specific project IDs, hosting domains, API configuration and Storage buckets must remain separate.
+- Production should use the official IEEE-provided domain.
+- Firebase default hosting domains are temporary setup domains only and must not be presented as the production domain.
+
 ## 19. Implementation Blockers
 
 These decisions are required before implementation:
 
-1. Initial and recovery Super Admin identities or bootstrap owner.
-2. Anonymous versus authenticated membership applications.
-3. Anonymous versus authenticated event registrations.
-4. Membership application cycle and resubmission policy.
-5. Member privacy and deletion/anonymization policy.
-6. Retention periods for applications, registrations, contacts, accounts, and exports.
-7. BAU official email domain policy and email-verification policy.
-8. Waitlist promotion behavior.
-9. Workshop versus event relationship choice.
-10. Article rich-text format.
-11. Storage allowed MIME types and size limits.
-12. Public registration anti-abuse mechanism, App Check, and rate limits.
-13. Export format and asynchronous/synchronous behavior.
-14. Firebase region, hosting, backup, and restore requirements.
-15. Recovery policy for lost Super Admin access.
+1. Institutional Super Admin transfer procedure and independent recovery owners.
+2. Membership application cycle naming and creation policy.
+3. Rejected-application resubmission field policy.
+4. Event/workshop waitlist notification delivery behavior.
+5. Email provider selection and sender configuration.
+6. Final Storage signed upload/download URL lifetime.
+7. Export delivery-window, compression and filename conventions.
+8. Firebase region compatibility for Firestore, Functions, Storage and Hosting.
+9. Final backup mechanism, IAM and restore procedure.
+10. Official IEEE production domain configuration details.
+11. Exact Rich Text JSON size, depth, block-count and nesting limits.
 
 ## 20. Decisions That Can Be Postponed
 
@@ -1302,3 +1524,47 @@ Risks:
 - Every permanent deletion must use a restricted Cloud Function.
 - Every Storage upload must require server authorization and ownership checks.
 - Security Rules, custom claims, permission documents, and Cloud Functions must be tested together.
+
+## 23. Implementation-Readiness Review
+
+### Approved and implementation-ready
+
+- Firebase architecture and frontend preservation.
+- Account/profile/member collection separation.
+- Server-authoritative `authorize(uid, section, action)` model.
+- Super Admin and custom Admin permissions.
+- Authenticated membership applications and resubmission.
+- Membership approval/rejection history.
+- Authenticated event and workshop registrations.
+- Transaction-safe cancellation and automatic waitlist promotion.
+- Independent workshop collection and independent workshop registrations.
+- Structured article rich text.
+- Server-enforced upload limits and formats.
+- Firebase email verification and built-in password recovery.
+- 14-day deletion for rejected applications, contact messages and audit logs.
+- App Check, rate limiting, contact CAPTCHA and server validation.
+- CSV/PDF exports with existing export permissions.
+- Separate Development/Production projects.
+- Daily 30-day backups and pre-change backups.
+- Official production domain requirement.
+
+### Remaining implementation blockers
+
+- Confirm the final institutionally owned Super Admin and recovery owner.
+- Select and configure the notification email provider.
+- Select the exact Backup mechanism and GCP IAM/restore procedure.
+- Verify independent `me-central1` support for every required service.
+- Configure the official IEEE domain and hosting DNS.
+- Approve application cycle naming and resubmission field rules.
+- Approve event/workshop waitlist notification content and delivery timing.
+- Decide exact signed-URL and public-download cache lifetimes.
+- Decide export delivery, compression and filename conventions.
+
+### Technical conflicts requiring resolution before coding
+
+- There are no remaining anonymous membership or event registration designs; any implementation that permits unauthenticated submission would conflict with the approved decisions.
+- There is no event/workshop linkage unless later explicitly added; workshops must remain independent.
+- Article rich text must remain structured JSON; sanitized arbitrary HTML is not an approved alternative.
+- Backup retention of 30 days is separate from the 14-day application/contact/audit retention.
+- Audit-log deletion after 14 days weakens long-term accountability and must not be replaced with a hidden backup copy or undocumented retention exception.
+- `me-central1` remains conditional; production locations must be confirmed for all services independently.
